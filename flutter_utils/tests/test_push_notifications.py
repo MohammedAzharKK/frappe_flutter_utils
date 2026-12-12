@@ -231,6 +231,40 @@ class TestPushNotifications(FrappeTestCase):
 			send.assert_called_once()
 		self.assertTrue(frappe.db.get_value(REGISTRATION_DOCTYPE, registration["name"], "push_enabled"))
 
+	def test_delivery_result_is_logged_per_device_without_token(self) -> None:
+		from firebase_admin import messaging
+
+		register_push_device("logged-token-one", "ios", "mobile")
+		self.headers["Authorization"] = f"token {self.second['api_key']}:{self.second['api_secret']}"
+		register_push_device("logged-token-two", "ios", "mobile")
+		responses = [
+			SimpleNamespace(success=True, message_id="projects/x/messages/1", exception=None),
+			SimpleNamespace(success=False, message_id=None, exception=messaging.UnregisteredError("gone")),
+		]
+		logger = Mock()
+		with (
+			patch("frappe.get_single", return_value=frappe._dict(enable_firebase_push=1)),
+			patch("flutter_utils.firebase.get_firebase_app", return_value="configured-app"),
+			patch(
+				"firebase_admin.messaging.send_each_for_multicast",
+				return_value=SimpleNamespace(responses=responses),
+			),
+			patch("flutter_utils.push_notifications.frappe.logger", return_value=logger),
+		):
+			send_push_notifications(
+				[self.user.name], "Title", "Body", app="mobile", data={"document_name": "DOC-1"}
+			)
+		entries = [call.args[0] for call in logger.info.call_args_list + logger.warning.call_args_list]
+		self.assertEqual(sorted(entry["result"] for entry in entries), ["sent", "unregistered"])
+		for entry in entries:
+			self.assertEqual(entry["user"], self.user.name)
+			self.assertEqual(entry["document_name"], "DOC-1")
+			self.assertNotIn("logged-token", str(entry))
+		self.assertEqual(
+			next(entry for entry in entries if entry["result"] == "sent")["message_id"],
+			"projects/x/messages/1",
+		)
+
 	def test_push_disabled_does_not_initialize_firebase(self) -> None:
 		with (
 			patch("frappe.get_single", return_value=frappe._dict(enable_firebase_push=0)),

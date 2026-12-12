@@ -1,6 +1,7 @@
 """Reusable managed-device FCM registration and background delivery."""
 
 import hashlib
+import logging
 import re
 from typing import Any
 
@@ -18,6 +19,7 @@ VALID_PLATFORMS = {"android", "ios", "web", "macos", "windows", "linux"}
 # every message names it explicitly instead of the low-importance fallback.
 ANDROID_CHANNEL_ID = "sync_updates_v2"
 ANDROID_ICON = "ic_launcher"
+DELIVERY_LOGGER = "push_delivery"
 
 
 def _token_hash(token: str) -> str:
@@ -126,7 +128,9 @@ def send_push_notifications(
 	if app:
 		filters["app"] = app
 	rows = frappe.get_all(
-		REGISTRATION_DOCTYPE, filters=filters, fields=["name", "fcm_token", "push_last_seen_at"]
+		REGISTRATION_DOCTYPE,
+		filters=filters,
+		fields=["name", "user", "app", "platform", "fcm_token", "push_last_seen_at"],
 	)
 	rows = [row for row in rows if row.fcm_token]
 	if not rows:
@@ -165,6 +169,7 @@ def send_push_notifications(
 				app=firebase_app,
 			)
 			for row, response in zip(batch, result.responses, strict=True):
+				_log_delivery(row, response, messaging, data)
 				if response.success:
 					continue
 				if isinstance(response.exception, messaging.UnregisteredError):
@@ -195,3 +200,34 @@ def send_push_notifications(
 		)
 		if strict:
 			raise RuntimeError("PushDeliveryFailed") from exc
+
+
+def _log_delivery(row: Any, response: Any, messaging: Any, data: dict[str, str] | None) -> None:
+	"""Record FCM's answer per device in logs/push_delivery.log. Never log the token."""
+	try:
+		exception = getattr(response, "exception", None)
+		if response.success:
+			result = "sent"
+		elif isinstance(exception, messaging.UnregisteredError):
+			result = "unregistered"
+		else:
+			result = "failed"
+		entry = {
+			"result": result,
+			"device": row.name,
+			"user": row.get("user"),
+			"app": row.get("app"),
+			"platform": row.get("platform"),
+			"message_id": getattr(response, "message_id", None),
+			"error": type(exception).__name__ if exception else None,
+			"error_code": getattr(exception, "code", None) if exception else None,
+			"route_kind": (data or {}).get("route_kind"),
+			"document_name": (data or {}).get("document_name"),
+		}
+		logger = frappe.logger(DELIVERY_LOGGER, allow_site=True, file_count=10, max_size=5_000_000)
+		# Frappe defaults to ERROR in production; delivery results are an audit trail.
+		logger.setLevel(logging.INFO)
+		(logger.info if result == "sent" else logger.warning)(entry)
+	except Exception:
+		# Logging must never break delivery or the unregistered-token cleanup.
+		pass
